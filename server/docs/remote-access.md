@@ -1,7 +1,9 @@
 # Optional remote access
 
-Cockpit listens through systemd socket activation but Bootsy deliberately does
-not expose TCP 9090 through firewalld. Reach it through SSH:
+Cockpit uses systemd socket activation and binds TCP 9090 only to IPv4/IPv6
+loopback, via `cockpit.socket.d/10-loopback.conf`. The server disables
+firewalld for K3s compatibility; the socket binding itself prevents direct
+remote access. Reach it through SSH:
 
 ```sh
 ssh -L 9090:localhost:9090 your-server

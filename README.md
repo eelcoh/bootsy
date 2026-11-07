@@ -146,6 +146,32 @@ sudo scripts/make-installer-usb.sh -d /dev/sdb -u eelco -i ghcr.io/eelcoh/bootsy
 sudo scripts/make-installer-usb.sh -d /dev/sdb -u eelco -n mybox -z Europe/Amsterdam
 ```
 
+The USB script requires Python 3.11+, OpenSSL (with SHA-512 crypt support),
+system timezone data, util-linux (`findmnt`/`lsblk`), and Podman. Keep the entire
+`scripts/lib/` directory alongside the script when copying it elsewhere.
+Usernames must be non-root, lowercase Linux account names (1–32 characters);
+hostnames must use valid DNS labels and timezones must be installed IANA names.
+SSH key files must contain one OpenSSH public key; comments are discarded.
+
+Passwords may contain quotes, backslashes, Unicode, and leading/trailing
+whitespace. They must be a single nonempty line of at most 255 UTF-8 bytes,
+without NUL or carriage returns. Input is preserved without shell whitespace
+trimming. The script disables shell tracing before password entry and passes
+the password only through stdin, not arguments or exported variables. Both
+configuration paths store a random-salted SHA-512 crypt hash with 100,000 rounds;
+the custom Kickstart path explicitly uses `--iscrypted`. TOML strings are escaped
+and round-trip checked before building. Protect the resulting ISO/USB and build
+outputs: a password hash still permits offline password guessing.
+
+Before unmounting anything, it rejects partitions/mapped devices
+as targets and protects the running system's root, boot, EFI, and separately
+mounted `/usr`/`var` backing disks. It follows encrypted/LVM/RAID ancestry and
+all Btrfs members, including bootc's composefs `/sysroot` layout. Unsupported or
+incomplete storage discovery aborts rather than guessing. It checks again
+immediately before writing and refuses a changed device identity. This does
+not make other disks safe to erase: check the displayed target carefully and
+do not disconnect or rearrange storage while the script runs.
+
 **Scripted, via kickstart on a stock Fedora Anaconda ISO** — no custom image
 build needed:
 
@@ -170,7 +196,8 @@ line, or embed it in the ISO with `mkksiso`.
 ### bootsy-server
 
 Boots to a console (`multi-user.target`); K3s/KubeVirt/Agent Substrate all
-come up automatically with no network needed on first boot. See
+come up automatically. Cluster reconciliation can require network access on
+first and subsequent boots. See
 [`server/README.md`](server/README.md) for `kubectl`/`virtctl` usage,
 deploying workloads/VMs, and bringing up the bundled desktop on demand.
 
@@ -203,7 +230,28 @@ group: `sudo usermod -aG docker $USER`, then re-login), `code` (VS Code),
 to your `~/.zshrc` to enable it, e.g. via chezmoi), `just` (task runner),
 `ptyxis` (a distrobox-integrated terminal alongside alacritty), and
 `flatpak` (Flathub and the default apps are installed on first boot by
-`flatpak-bootstrap.service` — give it a few seconds, same as Homebrew above).
+`flatpak-bootstrap.service` — downloads can take several minutes).
+
+**Flatpak provisioning and recovery:** the service installs Zen, Flatseal, and
+Bazaar system-wide, skipping apps already present. It writes
+`/var/lib/bootsy/flatpak-defaults-v1.complete` only after verifying all three.
+If a download fails partway through, the next attempt resumes with the missing
+apps rather than treating Zen alone as success. Each attempt is limited to
+15 minutes; failures retry after 30 seconds, with at most three starts in an
+hour. After resolving a network or repository problem, reset the retry limit
+and try again:
+
+```sh
+sudo systemctl reset-failed flatpak-bootstrap.service
+sudo systemctl start flatpak-bootstrap.service
+```
+
+After successful provisioning, the persistent marker prevents future boots
+from reinstalling apps you deliberately remove. To explicitly reseed defaults,
+stop the service, remove `/var/lib/bootsy/flatpak-defaults-v1.complete`, then run
+the recovery commands above. Older images have no marker, so updating to this
+version may reinstall missing defaults once. Future intentional default-set
+changes must bump the marker version in both the script and service.
 
 Every interactive shell also opens with a `fastfetch` banner (the Boxed
 logo plus OS/kernel/CPU/memory info) — wired up in `base`, so it's on both
@@ -240,6 +288,6 @@ journalctl --user -u vscode-dms-theme.service  # bootsy-desktop: VS Code's dynam
 ```
 
 See [`server/README.md`](server/README.md#troubleshooting) for
-K3s/KubeVirt/Agent Substrate troubleshooting and SELinux notes
-(`bootsy-server` only — `bootsy-desktop` stays at Fedora's default
-`enforcing`).
+K3s/KubeVirt/Agent Substrate troubleshooting and server SELinux notes.
+Both server and desktop currently use SELinux `permissive`; see the
+Containerfiles for the respective K3s and greeter compatibility reasons.

@@ -51,4 +51,6 @@ grep -q 'systemctl enable --force greetd.service' desktop/Containerfile
 ! grep -qE '(^|[[:space:]])gdm([[:space:]\\]|$)' desktop/Containerfile
 grep -q 'cosign sign --yes' .github/workflows/build-image.yml
 
+python3 -B -m unittest discover -s tests -p 'test_*.py'
+
 echo 'Bootsy static smoke checks passed.'

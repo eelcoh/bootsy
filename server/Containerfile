@@ -30,7 +30,7 @@ RUN sed -i 's/^SELINUX=enforcing/SELINUX=permissive/' /etc/selinux/config
 RUN systemctl disable firewalld.service
 
 # Administration, storage/UPS diagnostics, backups, and monitoring. Cockpit is
-# socket-activated locally but port 9090 is not opened; use an SSH tunnel.
+# socket-activated with loopback-only listeners; use an SSH tunnel.
 # Node Exporter is present for operators who choose to enable and expose it.
 RUN dnf -y install \
     cockpit-ws \
@@ -72,10 +72,14 @@ EOF
 RUN curl -sfL https://get.k3s.io | INSTALL_K3S_SKIP_START=true INSTALL_K3S_SKIP_ENABLE=true sh -s - server \
     --disable=traefik \
     --disable=servicelb \
-    --write-kubeconfig-mode=644
+    --write-kubeconfig-mode=600
 
+# This kubeconfig grants cluster-admin (effectively host root). Ordinary
+# users must use sudo for administration or supply their own scoped credentials.
 COPY <<-'EOF' /etc/profile.d/k3s-kubeconfig.sh
-export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+if [ "$(id -u)" -eq 0 ]; then
+    export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+fi
 EOF
 
 RUN systemctl enable k3s.service
@@ -94,20 +98,31 @@ RUN KUBEVIRT_VERSION=$(curl -s https://storage.googleapis.com/kubevirt-prow/rele
 
 COPY <<-'EOF' /usr/local/bin/bootstrap-kubevirt.sh
 #!/bin/bash
-set -e
+set -euo pipefail
 
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
-until kubectl get nodes >/dev/null 2>&1; do
-    echo "Waiting for local K3s node status..."
+until kubectl --request-timeout=10s get --raw=/readyz >/dev/null 2>&1; do
+    echo "Waiting for local K3s API readiness..."
     sleep 3
 done
 
-if ! kubectl get namespace kubevirt >/dev/null 2>&1; then
-    KUBEVIRT_VERSION=$(cat /etc/kubevirt-version)
-    echo "Deploying KubeVirt Operator version ${KUBEVIRT_VERSION}..."
-    kubectl create -f "https://github.com/kubevirt/kubevirt/releases/download/${KUBEVIRT_VERSION}/kubevirt-operator.yaml"
-    kubectl create -f "https://github.com/kubevirt/kubevirt/releases/download/${KUBEVIRT_VERSION}/kubevirt-cr.yaml"
-fi
+KUBEVIRT_VERSION=$(cat /etc/kubevirt-version)
+echo "Reconciling KubeVirt Operator version ${KUBEVIRT_VERSION}..."
+# These operator resources are owned by the image. Server-side apply avoids
+# the annotation-size limit on CRDs; take ownership from older bootstrap tools.
+kubectl apply --server-side --force-conflicts --field-manager=bootsy-bootstrap \
+    -f "https://github.com/kubevirt/kubevirt/releases/download/${KUBEVIRT_VERSION}/kubevirt-operator.yaml"
+kubectl wait --for=condition=Established crd/kubevirts.kubevirt.io --timeout=180s
+kubectl -n kubevirt rollout status deployment/virt-operator --timeout=300s
+# Do not force conflicts on the user-facing CR: report conflicting local
+# changes rather than silently taking ownership away from an administrator.
+kubectl apply --server-side --field-manager=bootsy-bootstrap \
+    -f "https://github.com/kubevirt/kubevirt/releases/download/${KUBEVIRT_VERSION}/kubevirt-cr.yaml"
+# Availability alone can still describe the old deployment during an upgrade.
+kubectl -n kubevirt wait \
+    --for="jsonpath={.status.observedKubeVirtVersion}=${KUBEVIRT_VERSION}" \
+    kubevirt/kubevirt --timeout=600s
+kubectl -n kubevirt wait --for=condition=Available kubevirt/kubevirt --timeout=600s
 
 echo "KubeVirt bootstrap complete."
 EOF
@@ -122,6 +137,9 @@ Requires=k3s.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+TimeoutStartSec=30min
+Restart=on-failure
+RestartSec=30s
 ExecStart=/usr/local/bin/bootstrap-kubevirt.sh
 
 [Install]
@@ -162,37 +180,47 @@ EOF
 
 COPY <<-'EOF' /usr/local/bin/bootstrap-agent-substrate.sh
 #!/bin/bash
-set -e
+set -euo pipefail
 
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
-until kubectl get nodes >/dev/null 2>&1; do
-    echo "Waiting for local K3s node status..."
+until kubectl --request-timeout=10s get --raw=/readyz >/dev/null 2>&1; do
+    echo "Waiting for local K3s API readiness..."
     sleep 3
 done
 
-until curl -sf http://localhost:5000/v2/ >/dev/null 2>&1; do
+until curl --max-time 10 -sf http://localhost:5000/v2/ >/dev/null 2>&1; do
     echo "Waiting for local container registry..."
     sleep 2
 done
 
-if ! kubectl get namespace ate-system >/dev/null 2>&1; then
-    SUBSTRATE_VERSION=$(cat /etc/agent-substrate-version)
-    SUBSTRATE_WORK_DIR="/var/lib/agent-substrate/${SUBSTRATE_VERSION}"
-    echo "Deploying Agent Substrate control plane (${SUBSTRATE_VERSION})..."
+SUBSTRATE_VERSION=$(cat /etc/agent-substrate-version)
+SUBSTRATE_WORK_DIR="/var/lib/agent-substrate/${SUBSTRATE_VERSION}"
+echo "Reconciling Agent Substrate control plane (${SUBSTRATE_VERSION})..."
 
-    # /opt is part of bootc's immutable image. Substrate's install script
-    # runs go generate and writes CRDs/RBAC manifests into its source tree,
-    # so prepare a persistent writable working copy for this image version.
-    if [ ! -e "${SUBSTRATE_WORK_DIR}/.source-ready" ]; then
-        mkdir -p "${SUBSTRATE_WORK_DIR}"
-        cp -a /opt/agent-substrate/. "${SUBSTRATE_WORK_DIR}/"
-        touch "${SUBSTRATE_WORK_DIR}/.source-ready"
-    fi
-
-    export KO_DOCKER_REPO=localhost:5000/ate
-    cd "${SUBSTRATE_WORK_DIR}"
-    ./hack/install-ate.sh --deploy-ate-system
+# Only the source copy is cached, never installation success. A namespace or
+# a previous successful boot does not prove that all resources still exist.
+if [ ! -e "${SUBSTRATE_WORK_DIR}/.source-ready" ]; then
+    mkdir -p "${SUBSTRATE_WORK_DIR}"
+    cp -a /opt/agent-substrate/. "${SUBSTRATE_WORK_DIR}/"
+    touch "${SUBSTRATE_WORK_DIR}/.source-ready"
 fi
+
+export KO_DOCKER_REPO=localhost:5000/ate
+export NO_DEV_ENV=1
+cd "${SUBSTRATE_WORK_DIR}"
+# v0.0.0's ensure_crds skips generation when two CRDs exist. Reconcile the
+# full generated set explicitly so partial installs and version changes heal.
+go generate ./api/v1alpha1 ./internal/controllers
+./hack/ko.sh apply -f manifests/ate-install/generated
+./hack/install-ate.sh --deploy-ate-system
+
+kubectl -n podcertificate-controller-system rollout status \
+    deployment/podcertificate-controller --timeout=300s
+for workload in deployment/ate-api-server-deployment deployment/ate-controller \
+    deployment/atenet-router deployment/dns daemonset/atelet statefulset/valkey-cluster; do
+    kubectl -n ate-system rollout status "$workload" --timeout=300s
+done
+kubectl -n ate-system wait --for=condition=complete job/valkey-cluster-init --timeout=300s
 
 echo "Agent Substrate control plane ready. Deploy actors via"
 echo "ActorTemplates/WorkerPools/SandboxConfigs -- see"
@@ -209,9 +237,11 @@ Requires=k3s.service docker-distribution.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# ko building/pushing plus per-component rollout waits routinely exceed
-# systemd's default 90s unit-start timeout.
-TimeoutStartSec=0
+# Bound each attempt, including upstream's otherwise unbounded wait loops.
+# Compilation plus rollouts needs much more than the default 90 seconds.
+TimeoutStartSec=60min
+Restart=on-failure
+RestartSec=30s
 # Without an explicit User=, systemd doesn't populate $HOME for this unit.
 # hack/install-ate.sh's `go tool ko` needs it to resolve GOPATH/GOMODCACHE
 # (both default to paths under $HOME) -- unset, it fails with "module cache

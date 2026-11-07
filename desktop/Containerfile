@@ -460,13 +460,25 @@ EOF
 # store Bluefin ships) gives a GUI for installing anything else from Flathub.
 COPY <<-'EOF' /usr/local/bin/bootstrap-flatpak.sh
 #!/bin/bash
-set -e
+set -euo pipefail
+
+# Bump this version in BOTH the script and unit when intentionally reseeding a
+# new default app set. Successful provisioning must not undo user removals.
+state_dir=/var/lib/bootsy
+marker="$state_dir/flatpak-defaults-v1.complete"
+[[ ! -e "$marker" ]] || exit 0
 
 flatpak remote-add --system --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-flatpak install --system --noninteractive flathub \
-    app.zen_browser.zen \
-    com.github.tchx84.Flatseal \
-    io.github.kolunmi.Bazaar
+for app in app.zen_browser.zen com.github.tchx84.Flatseal io.github.kolunmi.Bazaar; do
+    if ! flatpak info --system "$app" >/dev/null 2>&1; then
+        flatpak install --system --noninteractive --assumeyes flathub "$app"
+    fi
+    # Verify completion rather than treating a successful install invocation
+    # (or a single app's desktop entry) as proof that the full set exists.
+    flatpak info --system "$app" >/dev/null
+done
+install -d -m 0755 "$state_dir"
+touch "$marker"
 EOF
 RUN chmod +x /usr/local/bin/bootstrap-flatpak.sh
 
@@ -475,11 +487,16 @@ COPY <<-'EOF' /usr/lib/systemd/system/flatpak-bootstrap.service
 Description=Install Bootsy's default Flatpak applications
 After=network-online.target
 Wants=network-online.target
-ConditionPathExists=!/var/lib/flatpak/exports/share/applications/app.zen_browser.zen.desktop
+ConditionPathExists=!/var/lib/bootsy/flatpak-defaults-v1.complete
+StartLimitIntervalSec=1h
+StartLimitBurst=3
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+TimeoutStartSec=15min
+Restart=on-failure
+RestartSec=30s
 ExecStart=/usr/local/bin/bootstrap-flatpak.sh
 
 [Install]

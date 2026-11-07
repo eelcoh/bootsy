@@ -1,6 +1,9 @@
 #!/usr/bin/bash
 set -u
 
+# systemd does not source shell profiles; always check this host's cluster.
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+
 result=0
 check_unit() {
     local unit="$1"

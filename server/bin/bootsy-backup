@@ -10,6 +10,8 @@ fi
 source "$config"
 : "${RESTIC_REPOSITORY:?RESTIC_REPOSITORY must be set}"
 : "${RESTIC_PASSWORD_FILE:?RESTIC_PASSWORD_FILE must be set}"
+# Config assignments are shell variables; restic needs them in its environment.
+export RESTIC_REPOSITORY RESTIC_PASSWORD_FILE
 
 dump_dir=/var/lib/bootsy-backup
 install -d -m 0700 "$dump_dir"

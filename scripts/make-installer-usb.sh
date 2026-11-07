@@ -97,13 +97,23 @@ if [[ -z "$USERNAME" ]]; then
 	exit 1
 fi
 
-if [[ -n "$HOSTNAME" && ! "$HOSTNAME" =~ ^[a-zA-Z0-9.-]+$ ]]; then
-	echo "error: -n HOSTNAME must contain only letters, digits, '.', and '-' (it's written unquoted into a kickstart line)" >&2
+if ! command -v python3 >/dev/null 2>&1 \
+	|| ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+	echo "error: Python 3.11+ is required for installer validation and disk safety checks" >&2
 	exit 1
 fi
-
-if [[ -n "$SSH_KEY_FILE" && ! -f "$SSH_KEY_FILE" ]]; then
-	echo "error: SSH key file $SSH_KEY_FILE not found" >&2
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+CONFIG_GENERATOR="$SCRIPT_DIR/lib/installer_config.py"
+DISK_GUARD="$SCRIPT_DIR/lib/installer_disk_safety.py"
+CONFIG_ARGS=(--username "$USERNAME" --hostname "$HOSTNAME" --timezone "$TIMEZONE" --rootfs "$ROOTFS")
+if [[ -n "$SSH_KEY_FILE" ]]; then
+	CONFIG_ARGS+=(--ssh-key-file "$SSH_KEY_FILE")
+fi
+# Reject malformed metadata before confirmation, unmounting, or requesting a
+# password. The generator validates again when producing the final config.
+python3 "$CONFIG_GENERATOR" "${CONFIG_ARGS[@]}" --validate-only
+if ! command -v openssl >/dev/null 2>&1; then
+	echo "error: OpenSSL is required to hash the installer password" >&2
 	exit 1
 fi
 
@@ -117,15 +127,10 @@ if [[ ! -b "$DEVICE" ]]; then
 	exit 1
 fi
 
-# Refuse to touch whatever disk the running system's root filesystem lives
-# on, so a typo in -d can't brick the machine running this script.
-ROOT_SRC="$(findmnt -no SOURCE / )"
-ROOT_DISK="$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null || true)"
-DEVICE_NAME="$(basename "$DEVICE")"
-if [[ -n "$ROOT_DISK" && "$DEVICE_NAME" == "$ROOT_DISK" ]]; then
-	echo "error: $DEVICE appears to be the disk the running system is booted from. Refusing." >&2
-	exit 1
-fi
+# Refuse destructive operations unless all running-system backing disks can
+# be identified. Compare kernel device identities, not alias/path basenames.
+DEVICE="$(readlink -f "$DEVICE")"
+DEVICE_ID="$(python3 "$DISK_GUARD" "$DEVICE")"
 
 echo "== Target device =="
 lsblk -o NAME,SIZE,MODEL,TRAN,MOUNTPOINT "$DEVICE"
@@ -146,20 +151,16 @@ for part in $(lsblk -rno NAME,MOUNTPOINT "$DEVICE" | awk '$2 != "" {print $1}');
 	umount "/dev/$part"
 done
 
-read -r -s -p "Password for $USERNAME: " USER_PASSWORD
+# Never trace secret expansions, even when invoked with bash -x. Do not retain
+# an inherited export attribute on secret shell variables.
+set +x
+export -n USER_PASSWORD USER_PASSWORD_CONFIRM
+IFS= read -r -s -p "Password for $USERNAME: " USER_PASSWORD
 echo
-read -r -s -p "Confirm password: " USER_PASSWORD_CONFIRM
+IFS= read -r -s -p "Confirm password: " USER_PASSWORD_CONFIRM
 echo
 if [[ "$USER_PASSWORD" != "$USER_PASSWORD_CONFIRM" ]]; then
 	echo "error: passwords did not match" >&2
-	exit 1
-fi
-if [[ ( -n "$HOSTNAME" || -n "$TIMEZONE" ) && "$USER_PASSWORD" == *'"'* ]]; then
-	# -n/-z switch this script to writing a raw kickstart body (see below),
-	# where the password is embedded inside a double-quoted --password="..."
-	# argument; an embedded '"' would truncate that argument and corrupt the
-	# kickstart rather than fail loudly, so refuse instead of risking that.
-	echo 'error: password cannot contain a " character when -n/-z is used (it is embedded in a kickstart --password="..." argument)' >&2
 	exit 1
 fi
 unset USER_PASSWORD_CONFIRM
@@ -185,42 +186,9 @@ trap cleanup EXIT
 # entirely once a custom body is present - so when -n/-z is used, this script
 # has to supply all of that itself, not just the extra hostname/timezone
 # lines. See README.md "Fresh bare metal / VM" for the full explanation.
-{
-	if [[ -n "$HOSTNAME" || -n "$TIMEZONE" ]]; then
-		KS_HOSTNAME_OPT=""
-		if [[ -n "$HOSTNAME" ]]; then
-			KS_HOSTNAME_OPT=" --hostname=$HOSTNAME"
-		fi
-		KS_TIMEZONE="${TIMEZONE:-UTC}"
-		KS_BODY=$(cat <<-KSEOF
-			zerombr
-			clearpart --all --initlabel
-			autopart
-			lang en_US.UTF-8
-			keyboard us
-			network --bootproto=dhcp --activate --onboot=on${KS_HOSTNAME_OPT}
-			timezone ${KS_TIMEZONE} --utc
-			rootpw --lock
-			user --name="${USERNAME}" --password="${USER_PASSWORD}" --groups=wheel
-			KSEOF
-		)
-		if [[ -n "$SSH_KEY_FILE" ]]; then
-			KS_BODY="${KS_BODY}"$'\n'"sshkey --username=\"${USERNAME}\" \"$(cat "$SSH_KEY_FILE")\""
-		fi
-		echo "[customizations.installer.kickstart]"
-		echo "contents = '''"
-		echo "$KS_BODY"
-		echo "'''"
-	else
-		echo "[[customizations.user]]"
-		echo "name = \"$USERNAME\""
-		echo "password = \"$USER_PASSWORD\""
-		if [[ -n "$SSH_KEY_FILE" ]]; then
-			printf 'key = "%s"\n' "$(cat "$SSH_KEY_FILE")"
-		fi
-		echo 'groups = ["wheel"]'
-	fi
-} >"$CONFIG_FILE"
+# Only stdin carries the plaintext password. The helper emits a salted hash,
+# serializes TOML strings, and checks that the generated document round-trips.
+printf '%s' "$USER_PASSWORD" | python3 "$CONFIG_GENERATOR" "${CONFIG_ARGS[@]}" >"$CONFIG_FILE"
 unset USER_PASSWORD
 chmod 600 "$CONFIG_FILE"
 echo "== Building installer ISO for $IMAGE =="
@@ -249,6 +217,13 @@ echo "== Writing $ISO to $DEVICE =="
 # buffered writes on most USB flash controllers. conv=fsync + the explicit
 # sync below still guarantee the script doesn't exit before data has
 # actually reached the device.
+# Building may take hours. Re-discover storage immediately before the write
+# and refuse if the selected path now refers to a different kernel device.
+CURRENT_DEVICE_ID="$(python3 "$DISK_GUARD" "$DEVICE")"
+if [[ "$CURRENT_DEVICE_ID" != "$DEVICE_ID" ]]; then
+	echo "error: $DEVICE changed during the build; refusing to write" >&2
+	exit 1
+fi
 dd if="$ISO" of="$DEVICE" bs=4M status=progress conv=fsync
 sync
 
